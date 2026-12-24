@@ -1834,6 +1834,105 @@ def regression_model(case):
     return model
 
 
+@pytest.mark.parametrize("loops", [1, 2, 4])
+def test_dory2_shared_layers_have_independent_history(loops):
+    model = regression_model(model_case("dory2"))
+    model.config.n_recurrent_loops = loops
+    physical = model.language_model.model.layers
+    visits = model.layers
+    assert visits == physical[:2] + physical[2:5] * loops + physical[5:]
+    cache = model.make_cache()
+    assert len({id(entry) for entry in cache}) == len(cache) == 2 + 2 * loops
+    ids = mx.array([[1, 5, 6, 8, 4, 3]])
+    ModelChecks().prefill_parity(model, ids, {}, (1, 3))
+    model(ids, cache=cache)
+    for step in range(loops):
+        memory, attention = cache[1 + 2 * step : 3 + 2 * step]
+        assert memory[1].shape == (1, 4, 16, 32)
+        assert attention.offset == ids.shape[1]
+        if step:
+            assert not mx.allclose(memory[1], cache[1][1]).item()
+            assert not mx.allclose(attention.keys, cache[2].keys).item()
+    model.config.n_recurrent_loops = 3
+    with pytest.raises(ValueError, match="cache entries"):
+        model(ids[:, :1], cache=cache)
+    model.config.n_recurrent_loops = 0
+    with pytest.raises(ValueError, match="loop count"):
+        model.make_cache()
+
+
+def test_dory2_original_and_converted_checkpoint(tmp_path):
+    model = regression_model(model_case("dory2"))
+    parameters = dict(tree_flatten(model.parameters()))
+    source = {
+        name.removeprefix("language_model."): (
+            weight.swapaxes(1, 2) if name.endswith("conv1d.weight") else weight
+        )
+        for name, weight in parameters.items()
+    }
+    (tmp_path / "config.json").write_text(json.dumps(asdict(model.config)))
+    ids = mx.array([[1, 2, 4, 8]])
+    expected = model(ids).logits
+    for checkpoint in (source, parameters):
+        mx.save_safetensors(str(tmp_path / "model.safetensors"), checkpoint)
+        restored = load_model(tmp_path, strict=True)
+        ModelChecks().assert_close(restored(ids).logits, expected)
+    nn.quantize(
+        model,
+        bits=4,
+        group_size=64,
+        class_predicate=lambda p, m: (
+            hasattr(m, "to_quantized") and model.quant_predicate(p, m)
+        ),
+    )
+    mixer = model.layers[0].mixer
+    assert isinstance(mixer.v_proj, nn.QuantizedLinear)
+    assert isinstance(mixer.a_proj, nn.Linear)
+    assert isinstance(model.layers[2].loop_conditioning.down_proj, nn.Linear)
+    assert isinstance(model.language_model.model.state_update.proj, nn.Linear)
+
+
+def test_dory2_three_writes_per_token():
+    """Compare the shared kernel with direct updates of a nonzero memory."""
+    model = regression_model(model_case("dory2"))
+    mixer = model.layers[0].mixer
+    cache = model.make_cache()[0]
+    x = mx.random.normal((1, 4, 64))
+    cache[1] = mx.random.normal((1, 4, 16, 32))
+    state = cache[1]
+    inputs = mx.concatenate([mixer.v_proj(x), mixer.k_proj(x), mixer.q_proj(x)], -1)
+    convolved = nn.silu(mixer.conv1d(mx.pad(inputs, [(0, 0), (3, 0), (0, 0)])))
+    v, k, q = mx.split(convolved, [192, 384], -1)
+
+    def normalize(t):
+        t = t.reshape(1, 4, -1, 2, 32)
+        return mx.repeat(
+            t * mx.rsqrt(mx.sum(t**2, -1, keepdims=True) + 1e-6), 2, axis=3
+        )
+
+    keys, values = normalize(k), v.reshape(1, 4, 3, 4, 16)
+    queries = normalize(q)[:, :, 0] / math.sqrt(32)
+    decay = mx.exp(-mx.exp(mixer.A_log) * nn.softplus(mixer.a_proj(x) + mixer.dt_bias))
+    beta = mx.sigmoid(mixer.b_proj(x)).reshape(1, 4, 3, 4)
+    rows = []
+    for token in range(4):
+        state = state * decay[:, token, :, None, None]
+        for write in range(3):
+            key = keys[:, token, write]
+            estimate = mx.sum(state * key[:, :, None, :], -1)
+            error = values[:, token, write] - estimate
+            delta = error * beta[:, token, write, :, None]
+            state = state + delta[..., None] * key[:, :, None, :]
+        rows.append(mx.sum(state * queries[:, token, :, None, :], -1))
+    gated = mx.stack(rows, axis=1).reshape(1, 4, 64) * nn.silu(mixer.z_proj(x))
+    grouped = gated.reshape(1, 4, 2, 32)
+    y = grouped * mx.rsqrt(mx.mean(grouped**2, axis=-1, keepdims=True) + mixer.eps)
+    expected = mixer.out_proj(y.flatten(2) * mixer.norm.weight)
+    actual = mixer(x, None, cache)
+    ModelChecks().assert_close(actual, expected)
+    ModelChecks().assert_close(cache[1], state)
+
+
 @pytest.mark.parametrize("skip_norm", [False, True])
 @pytest.mark.parametrize("loops,loss_weights", [(1, None), (2, None), (1, [0.2, 0.3])])
 def test_nanbeige_loop_cache_and_chunked_prefill(skip_norm, loops, loss_weights):
@@ -1893,8 +1992,9 @@ def test_nanbeige_loop_cache_and_chunked_prefill(skip_norm, loops, loss_weights)
         model(ids, cache=[KVCache()])
 
 
-def test_nanbeige_explicit_padding_mask():
-    model = regression_model(model_case("nanbeige"))
+@pytest.mark.parametrize("family", ["nanbeige", "dory2"])
+def test_looped_model_explicit_padding_mask(family):
+    model = regression_model(model_case(family))
     ids = mx.array([[0, 0, 1, 2], [3, 4, 5, 6]])
     mask = (ids != 0).astype(mx.int32)
     expected = model(ids[:1, 2:]).logits
@@ -1910,10 +2010,11 @@ def test_nanbeige_explicit_padding_mask():
 
 
 @pytest.mark.parametrize("step,bits", [(None, None), (1, None), (3, None), (3, 8)])
-def test_nanbeige_padded_generation(step, bits):
+@pytest.mark.parametrize("family", ["nanbeige", "dory2"])
+def test_looped_model_padded_generation(family, step, bits):
     from mlx_vlm.generate.ar import generate_step
 
-    model = regression_model(model_case("nanbeige"))
+    model = regression_model(model_case(family))
 
     def tokens(ids):
         return [
@@ -1934,6 +2035,26 @@ def test_nanbeige_padded_generation(step, bits):
         ]
 
     assert tokens(mx.array([[0, 0, 1, 2]])) == tokens(mx.array([[1, 2]]))
+
+
+@pytest.mark.parametrize("family", ["nanbeige", "dory2"])
+def test_looped_model_quantized_cache_ignores_padding(family):
+    from mlx_vlm.generate.common import maybe_quantize_kv_cache
+    from mlx_vlm.models.cache import QuantizedKVCache
+
+    model = regression_model(model_case(family))
+
+    def decode(pad):
+        cache = model.make_cache()
+        ids = mx.array([[pad, pad, 1]])
+        model(ids, mask=mx.array([[False, False, True]]), cache=cache)
+        maybe_quantize_kv_cache(cache, 0, 32, 8, "uniform")
+        assert any(isinstance(c, QuantizedKVCache) for c in cache)
+        return model(mx.array([[2]]), cache=cache).logits
+
+    # Decode gets no prompt mask. Changing only masked IDs must leave all
+    # scores unchanged, even if the same token would win either way.
+    assert mx.allclose(decode(0), decode(3), atol=2e-5).item()
 
 
 @pytest.mark.parametrize("limit,pad", [(8, 0), (8, 2), (4, 0)])
